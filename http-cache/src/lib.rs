@@ -341,7 +341,7 @@ use std::{
 
 use http::{
     HeaderValue, Response, StatusCode,
-    header::{CACHE_CONTROL, EXPIRES, PRAGMA},
+    header::{AGE, CACHE_CONTROL, DATE, EXPIRES, PRAGMA},
     request, response,
 };
 use http_cache_semantics::{AfterResponse, BeforeRequest, CachePolicy};
@@ -2136,6 +2136,35 @@ fn merge_headers(dst: &mut http::HeaderMap, src: &http::HeaderMap) {
     }
 }
 
+/// `http-cache-semantics` copies headers with `HeaderMap::insert`, so a header
+/// that `src` repeats comes back in `copy` with only one of its values
+/// (kornelski/rusty-http-cache-semantics#33). Puts back all the values from
+/// `src` for such a header. `Age`, `Date` and `Warning` are left alone, since
+/// the policy sets those itself.
+fn restore_repeated_headers(copy: &mut http::HeaderMap, src: &http::HeaderMap) {
+    for name in src.keys() {
+        let values = src.get_all(name);
+        if name == AGE
+            || name == DATE
+            || name == WARNING
+            || values.iter().nth(1).is_none()
+        {
+            continue;
+        }
+        let mut copied = copy.get_all(name).iter();
+        let collapsed = match (copied.next(), copied.next()) {
+            (Some(value), None) => values.iter().any(|v| v == value),
+            _ => false,
+        };
+        if collapsed {
+            copy.remove(name);
+            for value in values {
+                copy.append(name.clone(), value.clone());
+            }
+        }
+    }
+}
+
 /// The directives of every `Cache-Control` header, trimmed.
 fn cache_control_directives(
     headers: &http::HeaderMap,
@@ -2538,6 +2567,10 @@ where
         match before_req {
             BeforeRequest::Fresh(mut fresh_parts) => {
                 drop_policy_cache_control(&mut fresh_parts.headers, None);
+                restore_repeated_headers(
+                    &mut fresh_parts.headers,
+                    cached_res.headers(),
+                );
                 merge_headers(cached_res.headers_mut(), &fresh_parts.headers);
                 if self.options.cache_status_headers {
                     response_cache_status(&mut cached_res, HitOrMiss::HIT);
@@ -2548,7 +2581,11 @@ where
                 }
                 Ok(cached_res)
             }
-            BeforeRequest::Stale { request: stale_parts, matches } => {
+            BeforeRequest::Stale { request: mut stale_parts, matches } => {
+                restore_repeated_headers(
+                    &mut stale_parts.headers,
+                    &parts.headers,
+                );
                 let serve_stale = matches
                     && allows_stale_on_error(
                         cached_res.headers(),
@@ -2616,6 +2653,14 @@ where
                                     drop_policy_cache_control(
                                         &mut new_parts.headers,
                                         Some(&cond_parts.headers),
+                                    );
+                                    restore_repeated_headers(
+                                        &mut new_parts.headers,
+                                        &cond_parts.headers,
+                                    );
+                                    restore_repeated_headers(
+                                        &mut new_parts.headers,
+                                        cached_res.headers(),
                                     );
                                     merge_headers(
                                         cached_res.headers_mut(),
@@ -3087,18 +3132,26 @@ impl<T: CacheManager> HttpCache<T> {
         let parts = middleware.parts()?;
         let before_req = policy.before_request(&parts, SystemTime::now());
         let matches = match before_req {
-            BeforeRequest::Fresh(mut parts) => {
-                drop_policy_cache_control(&mut parts.headers, None);
-                cached_res.update_headers(&parts)?;
+            BeforeRequest::Fresh(mut fresh_parts) => {
+                drop_policy_cache_control(&mut fresh_parts.headers, None);
+                restore_repeated_headers(
+                    &mut fresh_parts.headers,
+                    &cached_res.parts()?.headers,
+                );
+                cached_res.update_headers(&fresh_parts)?;
                 if self.options.cache_status_headers {
                     cached_res.cache_status(HitOrMiss::HIT);
                     cached_res.cache_lookup_status(HitOrMiss::HIT);
                 }
                 return Ok(cached_res);
             }
-            BeforeRequest::Stale { request: parts, matches } => {
+            BeforeRequest::Stale { request: mut stale_parts, matches } => {
                 if matches {
-                    middleware.update_headers(&parts)?;
+                    restore_repeated_headers(
+                        &mut stale_parts.headers,
+                        &parts.headers,
+                    );
+                    middleware.update_headers(&stale_parts)?;
                 }
                 matches
             }
@@ -3145,6 +3198,14 @@ impl<T: CacheManager> HttpCache<T> {
                             drop_policy_cache_control(
                                 &mut parts.headers,
                                 Some(&cond_parts.headers),
+                            );
+                            restore_repeated_headers(
+                                &mut parts.headers,
+                                &cond_parts.headers,
+                            );
+                            restore_repeated_headers(
+                                &mut parts.headers,
+                                &cached_res.parts()?.headers,
                             );
                             cached_res.update_headers(&parts)?;
                         }
@@ -3456,7 +3517,8 @@ where
         policy: &CachePolicy,
     ) -> Result<()> {
         let before_req = policy.before_request(parts, SystemTime::now());
-        if let BeforeRequest::Stale { request, .. } = before_req {
+        if let BeforeRequest::Stale { mut request, .. } = before_req {
+            restore_repeated_headers(&mut request.headers, &parts.headers);
             parts.headers.extend(request.headers);
         }
         Ok(())
@@ -3611,7 +3673,8 @@ impl<T: CacheManager> HttpCacheInterface for HttpCache<T> {
         policy: &CachePolicy,
     ) -> Result<()> {
         let before_req = policy.before_request(parts, SystemTime::now());
-        if let BeforeRequest::Stale { request, .. } = before_req {
+        if let BeforeRequest::Stale { mut request, .. } = before_req {
+            restore_repeated_headers(&mut request.headers, &parts.headers);
             parts.headers.extend(request.headers);
         }
         Ok(())

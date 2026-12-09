@@ -562,6 +562,54 @@ async fn revalidation_304() {
 }
 
 #[tokio::test]
+async fn revalidation_keeps_repeated_request_headers() {
+    let temp_dir = TempDir::new().unwrap();
+    let manager = CACacheManager::new(temp_dir.path().into(), true);
+    let mock_server = MockServer::start().await;
+    Mock::given(method(GET))
+        .and(header("if-none-match", "\"v1\""))
+        .respond_with(ResponseTemplate::new(304))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+    Mock::given(method(GET))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("cache-control", MUST_REVALIDATE)
+                .insert_header("etag", "\"v1\"")
+                .set_body_bytes(TEST_BODY),
+        )
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+    let url = format!("{}/", mock_server.uri());
+    let agent = CachedAgent::builder()
+        .cache_manager(manager)
+        .cache_mode(CacheMode::Default)
+        .build()
+        .unwrap();
+
+    for _ in 0..2 {
+        let res = agent
+            .get(&url)
+            .set("X-Test", "a")
+            .set("X-Test", "b")
+            .call()
+            .await
+            .unwrap();
+        assert_eq!(res.as_bytes(), TEST_BODY);
+    }
+
+    // The second request was the revalidation, and kept both values.
+    let requests = mock_server.received_requests().await.unwrap();
+    let revalidation = requests.last().unwrap();
+    assert!(revalidation.headers.contains_key("if-none-match"));
+    let values: Vec<_> =
+        revalidation.headers.get_all("x-test").iter().collect();
+    assert_eq!(values, ["a", "b"]);
+}
+
+#[tokio::test]
 async fn revalidation_200() {
     let temp_dir = TempDir::new().unwrap();
     let manager = CACacheManager::new(temp_dir.path().into(), true);

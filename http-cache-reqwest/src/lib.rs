@@ -367,6 +367,17 @@ pub(crate) use middlewest as client_middleware;
 #[cfg(not(feature = "middlewest"))]
 pub(crate) use reqwest_middleware as client_middleware;
 
+/// Replaces `dst` entries for every header name present in `src`, keeping
+/// every value of a repeated header (clear-then-append).
+fn merge_headers(dst: &mut http::HeaderMap, src: &http::HeaderMap) {
+    for name in src.keys() {
+        dst.remove(name);
+    }
+    for (name, value) in src.iter() {
+        dst.append(name.clone(), value.clone());
+    }
+}
+
 /// Helper function to convert our error types to reqwest middleware errors
 fn to_middleware_error<E: std::error::Error + Send + Sync + 'static>(
     error: E,
@@ -461,9 +472,7 @@ impl Middleware for ReqwestMiddleware<'_> {
         self.req.method() == Method::GET || self.req.method() == Method::HEAD
     }
     fn update_headers(&mut self, parts: &Parts) -> Result<()> {
-        for header in parts.headers.iter() {
-            self.req.headers_mut().insert(header.0.clone(), header.1.clone());
-        }
+        merge_headers(self.req.headers_mut(), &parts.headers);
         Ok(())
     }
     fn force_no_cache(&mut self) -> Result<()> {
@@ -741,10 +750,10 @@ where
                             );
                         }
                         FetchRequest::Conditional(cond_parts) => {
-                            for (name, value) in cond_parts.headers.iter() {
-                                req.headers_mut()
-                                    .insert(name.clone(), value.clone());
-                            }
+                            merge_headers(
+                                req.headers_mut(),
+                                &cond_parts.headers,
+                            );
                         }
                     }
 

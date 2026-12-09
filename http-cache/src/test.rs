@@ -2204,6 +2204,59 @@ mod ttl_tests {
     }
 }
 
+/// The values of the header `name` in `headers`.
+fn header_values<'a>(headers: &'a http::HeaderMap, name: &str) -> Vec<&'a str> {
+    headers.get_all(name).iter().map(|v| v.to_str().unwrap()).collect()
+}
+
+#[test]
+fn restore_repeated_headers_after_before_request() -> Result<()> {
+    use http_cache_semantics::{BeforeRequest, CachePolicy};
+    use std::time::SystemTime;
+
+    let req = http::Request::get("http://example.com/")
+        .header("x-test", "a")
+        .header("x-test", "b")
+        .body(())?;
+    for (cache_control, fresh) in [("max-age=3600", true), ("no-cache", false)]
+    {
+        let res = http::Response::builder()
+            .header(CACHE_CONTROL, cache_control)
+            .header("etag", "\"v1\"")
+            .header("x-multi", "a")
+            .header("x-multi", "b")
+            .body(())?;
+        let policy = CachePolicy::new(&req, &res);
+        match policy.before_request(&req, SystemTime::now()) {
+            BeforeRequest::Fresh(mut parts) => {
+                assert!(fresh);
+                crate::restore_repeated_headers(
+                    &mut parts.headers,
+                    res.headers(),
+                );
+                assert_eq!(
+                    header_values(&parts.headers, "x-multi"),
+                    ["a", "b"]
+                );
+                assert_eq!(header_values(&parts.headers, "age"), ["0"]);
+            }
+            BeforeRequest::Stale { request: mut parts, .. } => {
+                assert!(!fresh);
+                crate::restore_repeated_headers(
+                    &mut parts.headers,
+                    req.headers(),
+                );
+                assert_eq!(header_values(&parts.headers, "x-test"), ["a", "b"]);
+                assert_eq!(
+                    header_values(&parts.headers, "if-none-match"),
+                    ["\"v1\""]
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn allows_stale_on_error_directives() -> Result<()> {
     let cases = [
