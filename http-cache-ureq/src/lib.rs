@@ -813,14 +813,21 @@ impl Middleware for UreqMiddleware<'_> {
     }
 
     fn update_headers(&mut self, parts: &Parts) -> http_cache::Result<()> {
+        let mut headers = Vec::with_capacity(parts.headers.len());
         for (name, value) in parts.headers.iter() {
             let value_str = value.to_str().map_err(|e| {
                 BoxError::from(format!("Invalid header value: {}", e))
             })?;
-            let name_str = name.as_str().to_string();
-            self.headers.retain(|(n, _)| n != &name_str);
-            self.headers.push((name_str, value_str.to_string()));
+            headers.push((name.as_str().to_string(), value_str.to_string()));
         }
+        // Clear-then-append, so that every value of a repeated header is kept.
+        self.headers.retain(|(n, _)| {
+            !parts
+                .headers
+                .keys()
+                .any(|name| n.eq_ignore_ascii_case(name.as_str()))
+        });
+        self.headers.extend(headers);
         Ok(())
     }
 

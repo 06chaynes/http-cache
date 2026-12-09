@@ -809,6 +809,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn revalidation_keeps_repeated_request_headers() -> Result<()> {
+        let cache_dir = tempfile::tempdir()?;
+        let cache_manager =
+            CACacheManager::new(cache_dir.path().to_path_buf(), false);
+        let cache_layer = HttpCacheLayer::new(cache_manager);
+
+        // The `x-test` values of every request the origin gets.
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let service = tower::service_fn({
+            let received = received.clone();
+            move |req: Request<Full<Bytes>>| {
+                let values: Vec<String> = req
+                    .headers()
+                    .get_all("x-test")
+                    .iter()
+                    .map(|v| v.to_str().unwrap().to_string())
+                    .collect();
+                received.lock().unwrap().push(values);
+                let status = if req.headers().contains_key("if-none-match") {
+                    StatusCode::NOT_MODIFIED
+                } else {
+                    StatusCode::OK
+                };
+                async move {
+                    Response::builder()
+                        .status(status)
+                        .header("cache-control", "public, must-revalidate")
+                        .header("etag", "\"123456\"")
+                        .body(Full::new(Bytes::from(TEST_BODY)))
+                }
+            }
+        });
+        let mut cached_service = cache_layer.layer(service);
+
+        for _ in 0..2 {
+            let request = Request::builder()
+                .uri("https://example.com/revalidate")
+                .method("GET")
+                .header("x-test", "a")
+                .header("x-test", "b")
+                .body(Full::new(Bytes::new()))?;
+            let response = cached_service.ready().await?.call(request).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+
+        // The second request was the revalidation, and kept both values.
+        assert_eq!(*received.lock().unwrap(), [["a", "b"], ["a", "b"]]);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn revalidation_200() -> Result<()> {
         let cache_dir = tempfile::tempdir()?;
         let cache_manager =
