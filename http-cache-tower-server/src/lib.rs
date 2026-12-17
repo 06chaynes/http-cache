@@ -654,21 +654,16 @@ where
                             // CachePolicy says fresh - use it
                             true
                         }
-                        BeforeRequest::Stale { .. } => {
+                        BeforeRequest::Stale { matches, .. } => {
                             // CachePolicy says stale. This could be due to:
-                            // 1. Vary header mismatch
+                            // 1. A request that doesn't match the stored one:
+                            //    another URI, host or Vary header value
                             // 2. Time-based staleness per cache headers
                             // 3. No explicit TTL (cache_by_default or public-only)
                             //
                             // For case 3, our TTL tracking is authoritative.
                             // For cases 1-2, we should respect CachePolicy.
-                            if has_explicit_ttl {
-                                // Had explicit TTL - trust CachePolicy
-                                false
-                            } else {
-                                // No explicit TTL - use our TTL
-                                !cached.is_stale()
-                            }
+                            matches && !has_explicit_ttl && !cached.is_stale()
                         }
                     };
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.8] - 2026-11-23
+
+### Fixed
+
+- A stored response without `max-age` or `s-maxage` is now served only for a request that matches it, as one with either already was. Previously it was served for any request with the same cache key, so a response for another `Vary` variant, host or query string, such as another user's with `Vary: Cookie`, could be served ([GHSA-786r-q9rp-86jf](https://github.com/06chaynes/http-cache/security/advisories/GHSA-786r-q9rp-86jf))
+
 ## [0.2.7] - 2026-11-11
 
 ### Changed
