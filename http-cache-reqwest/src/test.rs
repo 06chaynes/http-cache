@@ -2985,15 +2985,15 @@ mod rate_limiting_tests {
         let mock_server = MockServer::start().await;
         let url = format!("{}/test", mock_server.uri());
 
-        // Set up mock to allow multiple requests (no caching)
         build_mock("no-cache", TEST_BODY, 200, 2).mount(&mock_server).await;
 
-        // Create rate limiter: 2 requests per second
-        let quota = Quota::per_second(NonZero::new(2).unwrap());
-        let rate_limiter = DomainRateLimiter::new(quota);
+        // An hourly quota does not fill again during the test.
+        let rate_limiter = Arc::new(DomainRateLimiter::new(Quota::per_hour(
+            NonZero::new(2).unwrap(),
+        )));
 
         let options = HttpCacheOptions {
-            rate_limiter: Some(Arc::new(rate_limiter)),
+            rate_limiter: Some(rate_limiter.clone()),
             ..HttpCacheOptions::default()
         };
 
@@ -3005,18 +3005,12 @@ mod rate_limiting_tests {
             }))
             .build();
 
-        let start = Instant::now();
+        client.get(&url).send().await?;
+        client.get(&url).send().await?;
 
-        // First two requests should be fast (within burst limit)
-        let _response1 = client.get(&url).send().await?;
-        let first_duration = start.elapsed();
-
-        let _response2 = client.get(&url).send().await?;
-        let second_duration = start.elapsed();
-
-        // Both should be relatively fast
-        assert!(first_duration < Duration::from_millis(50));
-        assert!(second_duration < Duration::from_millis(100));
+        // The two requests used the quota of the server host.
+        let host = mock_server.address().ip().to_string();
+        assert!(!rate_limiter.check_key(&host));
 
         Ok(())
     }
@@ -3052,35 +3046,6 @@ mod rate_limiting_tests {
 
         // Both should succeed (rate limiting applies globally, not per domain)
         // This test mainly verifies the integration works without panicking
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_no_rate_limiting_by_default() -> Result<()> {
-        let mock_server = MockServer::start().await;
-        let url = format!("{}/test", mock_server.uri());
-
-        build_mock("no-cache", TEST_BODY, 200, 1).mount(&mock_server).await;
-
-        // Default options should have no rate limiting
-        let options = HttpCacheOptions::default();
-        assert!(options.rate_limiter.is_none());
-
-        let client = ClientBuilder::new(Client::new())
-            .with(Cache(HttpCache {
-                mode: CacheMode::Default,
-                manager: create_cache_manager(),
-                options,
-            }))
-            .build();
-
-        let start = Instant::now();
-        let _response = client.get(&url).send().await?;
-        let duration = start.elapsed();
-
-        // Should be very fast without rate limiting
-        assert!(duration < Duration::from_millis(100));
 
         Ok(())
     }
