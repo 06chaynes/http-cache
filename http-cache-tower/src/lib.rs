@@ -249,9 +249,7 @@ where
         &mut self,
         parts: &request::Parts,
     ) -> http_cache::Result<()> {
-        for (name, value) in parts.headers.iter() {
-            self.parts.headers.insert(name.clone(), value.clone());
-        }
+        http_cache::merge_headers(&mut self.parts.headers, &parts.headers);
         Ok(())
     }
 

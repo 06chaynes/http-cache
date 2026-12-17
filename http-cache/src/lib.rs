@@ -342,7 +342,9 @@ use std::{
 use http::{
     HeaderValue, Response, StatusCode,
     header::{
-        CACHE_CONTROL, EXPIRES, IF_MODIFIED_SINCE, IF_NONE_MATCH, PRAGMA,
+        AGE, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
+        DATE, EXPIRES, IF_MODIFIED_SINCE, IF_NONE_MATCH, PRAGMA,
+        TRANSFER_ENCODING,
     },
     request, response,
 };
@@ -2132,16 +2134,67 @@ fn apply_modify_response_shim<B>(
     }
 }
 
-/// Replaces `dst` entries for every header name present in `src`, preserving
-/// multi-valued headers (clear-then-append; naive `insert`/`extend` drops or
-/// doubles values like `Set-Cookie`).
-fn merge_headers(dst: &mut http::HeaderMap, src: &http::HeaderMap) {
+/// Replaces the values in `dst` of each header name in `src` with all the
+/// values of that name in `src`. Use it as an alternative to `insert` or
+/// `extend`. These drop or duplicate the values of a header with more than one
+/// value, for example `Set-Cookie`.
+pub fn merge_headers(dst: &mut http::HeaderMap, src: &http::HeaderMap) {
     for name in src.keys() {
         dst.remove(name);
     }
     for (name, value) in src.iter() {
         dst.append(name.clone(), value.clone());
     }
+}
+
+/// Puts back all the values from `src` of a header that has only one of them in
+/// `copy`. `http-cache-semantics` copies headers with `HeaderMap::insert`, which
+/// keeps one value of each header (kornelski/rusty-http-cache-semantics#33).
+/// The function does not change `Age`, `Date` and `Warning`, because the policy
+/// sets them.
+fn restore_repeated_headers(copy: &mut http::HeaderMap, src: &http::HeaderMap) {
+    for name in src.keys() {
+        let values = src.get_all(name);
+        if name == AGE
+            || name == DATE
+            || name == WARNING
+            || values.iter().nth(1).is_none()
+        {
+            continue;
+        }
+        let mut copied = copy.get_all(name).iter();
+        let collapsed = match (copied.next(), copied.next()) {
+            (Some(value), None) => values.iter().any(|v| v == value),
+            _ => false,
+        };
+        if collapsed {
+            copy.remove(name);
+            for value in values {
+                copy.append(name.clone(), value.clone());
+            }
+        }
+    }
+}
+
+/// The fields of the stored body, which a 304 does not update (RFC 9111 3.2).
+const BODY_FIELDS: [http::HeaderName; 4] =
+    [CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, TRANSFER_ENCODING];
+
+/// Puts back the values that the policy removed from a response that a 304
+/// updated. The fields of the 304 replace the `stored` fields with the same
+/// name, but not the body fields (RFC 9111 3.2).
+fn restore_revalidated_headers(
+    copy: &mut http::HeaderMap,
+    stored: &http::HeaderMap,
+    not_modified: &http::HeaderMap,
+) {
+    let mut replacements = not_modified.clone();
+    for name in &BODY_FIELDS {
+        replacements.remove(name);
+    }
+    let mut updated = stored.clone();
+    merge_headers(&mut updated, &replacements);
+    restore_repeated_headers(copy, &updated);
 }
 
 /// The directives of every `Cache-Control` header, trimmed.
@@ -2546,6 +2599,10 @@ where
         match before_req {
             BeforeRequest::Fresh(mut fresh_parts) => {
                 drop_policy_cache_control(&mut fresh_parts.headers, None);
+                restore_repeated_headers(
+                    &mut fresh_parts.headers,
+                    cached_res.headers(),
+                );
                 merge_headers(cached_res.headers_mut(), &fresh_parts.headers);
                 if self.options.cache_status_headers {
                     response_cache_status(&mut cached_res, HitOrMiss::HIT);
@@ -2556,7 +2613,7 @@ where
                 }
                 Ok(cached_res)
             }
-            BeforeRequest::Stale { request: stale_parts, matches } => {
+            BeforeRequest::Stale { request: mut stale_parts, matches } => {
                 let serve_stale = matches
                     && allows_stale_on_error(
                         cached_res.headers(),
@@ -2568,6 +2625,10 @@ where
 
                 let revalidate = matches && !has_own_validator(&parts.headers);
                 let fetch_result = if revalidate {
+                    restore_repeated_headers(
+                        &mut stale_parts.headers,
+                        &parts.headers,
+                    );
                     fetch(FetchRequest::Conditional(Box::new(stale_parts)))
                         .await
                 } else if analysis.cache_mode == CacheMode::NoCache {
@@ -2625,6 +2686,11 @@ where
                                     drop_policy_cache_control(
                                         &mut new_parts.headers,
                                         Some(&cond_parts.headers),
+                                    );
+                                    restore_revalidated_headers(
+                                        &mut new_parts.headers,
+                                        cached_res.headers(),
+                                        &cond_parts.headers,
                                     );
                                     merge_headers(
                                         cached_res.headers_mut(),
@@ -3099,18 +3165,26 @@ impl<T: CacheManager> HttpCache<T> {
         let parts = middleware.parts()?;
         let before_req = policy.before_request(&parts, SystemTime::now());
         let (matches, revalidate) = match before_req {
-            BeforeRequest::Fresh(mut parts) => {
-                drop_policy_cache_control(&mut parts.headers, None);
-                cached_res.update_headers(&parts)?;
+            BeforeRequest::Fresh(mut fresh_parts) => {
+                drop_policy_cache_control(&mut fresh_parts.headers, None);
+                restore_repeated_headers(
+                    &mut fresh_parts.headers,
+                    &cached_res.parts()?.headers,
+                );
+                cached_res.update_headers(&fresh_parts)?;
                 if self.options.cache_status_headers {
                     cached_res.cache_status(HitOrMiss::HIT);
                     cached_res.cache_lookup_status(HitOrMiss::HIT);
                 }
                 return Ok(cached_res);
             }
-            BeforeRequest::Stale { request: stale_parts, matches } => {
+            BeforeRequest::Stale { request: mut stale_parts, matches } => {
                 let revalidate = matches && !has_own_validator(&parts.headers);
                 if revalidate {
+                    restore_repeated_headers(
+                        &mut stale_parts.headers,
+                        &parts.headers,
+                    );
                     middleware.update_headers(&stale_parts)?;
                 }
                 (matches, revalidate)
@@ -3158,6 +3232,11 @@ impl<T: CacheManager> HttpCache<T> {
                             drop_policy_cache_control(
                                 &mut parts.headers,
                                 Some(&cond_parts.headers),
+                            );
+                            restore_revalidated_headers(
+                                &mut parts.headers,
+                                &cached_res.parts()?.headers,
+                                &cond_parts.headers,
                             );
                             cached_res.update_headers(&parts)?;
                         }
@@ -3472,7 +3551,8 @@ where
         policy: &CachePolicy,
     ) -> Result<()> {
         let before_req = policy.before_request(parts, SystemTime::now());
-        if let BeforeRequest::Stale { request, .. } = before_req {
+        if let BeforeRequest::Stale { mut request, .. } = before_req {
+            restore_repeated_headers(&mut request.headers, &parts.headers);
             parts.headers.extend(request.headers);
         }
         Ok(())
@@ -3627,7 +3707,8 @@ impl<T: CacheManager> HttpCacheInterface for HttpCache<T> {
         policy: &CachePolicy,
     ) -> Result<()> {
         let before_req = policy.before_request(parts, SystemTime::now());
-        if let BeforeRequest::Stale { request, .. } = before_req {
+        if let BeforeRequest::Stale { mut request, .. } = before_req {
+            restore_repeated_headers(&mut request.headers, &parts.headers);
             parts.headers.extend(request.headers);
         }
         Ok(())

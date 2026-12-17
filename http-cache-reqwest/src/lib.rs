@@ -349,7 +349,7 @@ use http::{
 };
 use http_cache::{
     BoxError, HitOrMiss, Middleware, Result, Url, XCACHE, XCACHELOOKUP,
-    url_parse,
+    merge_headers, url_parse,
 };
 use reqwest::{Request, Response, ResponseBuilderExt};
 #[cfg(all(feature = "reqwest-middleware", feature = "middlewest"))]
@@ -461,9 +461,7 @@ impl Middleware for ReqwestMiddleware<'_> {
         self.req.method() == Method::GET || self.req.method() == Method::HEAD
     }
     fn update_headers(&mut self, parts: &Parts) -> Result<()> {
-        for header in parts.headers.iter() {
-            self.req.headers_mut().insert(header.0.clone(), header.1.clone());
-        }
+        merge_headers(self.req.headers_mut(), &parts.headers);
         Ok(())
     }
     fn force_no_cache(&mut self) -> Result<()> {
@@ -741,10 +739,10 @@ where
                             );
                         }
                         FetchRequest::Conditional(cond_parts) => {
-                            for (name, value) in cond_parts.headers.iter() {
-                                req.headers_mut()
-                                    .insert(name.clone(), value.clone());
-                            }
+                            merge_headers(
+                                req.headers_mut(),
+                                &cond_parts.headers,
+                            );
                         }
                     }
 

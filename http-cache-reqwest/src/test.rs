@@ -1248,6 +1248,174 @@ async fn no_duplicate_headers_on_revalidation() -> Result<()> {
     Ok(())
 }
 
+/// The values of the header `name` in `headers`.
+fn header_values<'a>(headers: &'a http::HeaderMap, name: &str) -> Vec<&'a str> {
+    headers.get_all(name).iter().map(|v| v.to_str().unwrap()).collect()
+}
+
+/// Sends three requests through `cache`, each with two `x-test` values. A stale
+/// 200 answers the first request. It has two values of `x-stored`, `x-updated`,
+/// `x-replaced` and `content-range`. A 304 answers the two revalidations. It
+/// has two values of `x-updated`, and one value of `x-replaced` and
+/// `content-range`. Asserts that the revalidation request, the response to it
+/// and the stored response keep all values of a header. Also asserts that the
+/// 304 replaces all stored values of `x-replaced`, but not of the body field
+/// `content-range`. `legacy_headers` skips the response checks, for a cache
+/// that keeps one value for each header.
+async fn assert_revalidation_keeps_repeated_headers(
+    cache: impl client_middleware::Middleware,
+    legacy_headers: bool,
+) -> Result<()> {
+    const ETAG: &str = "\"v1\"";
+    let mock_server = MockServer::start().await;
+    Mock::given(method(GET))
+        .and(header("if-none-match", ETAG))
+        .respond_with(
+            ResponseTemplate::new(304)
+                .insert_header("etag", ETAG)
+                .append_header("x-updated", "c")
+                .append_header("x-updated", "d")
+                .insert_header("x-replaced", "a")
+                .insert_header("content-range", "bytes 0-3/8"),
+        )
+        .expect(2)
+        .mount(&mock_server)
+        .await;
+    Mock::given(method(GET))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("cache-control", "max-age=0, must-revalidate")
+                .insert_header("etag", ETAG)
+                .append_header("x-stored", "a")
+                .append_header("x-stored", "b")
+                .append_header("x-updated", "a")
+                .append_header("x-updated", "b")
+                .append_header("x-replaced", "a")
+                .append_header("x-replaced", "b")
+                .append_header("content-range", "bytes 0-3/4")
+                .append_header("content-range", "bytes 0-3/5")
+                .set_body_bytes(TEST_BODY),
+        )
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+    let url = format!("{}/", mock_server.uri());
+    let client = ClientBuilder::new(Client::new()).with(cache).build();
+
+    let expected: [(&[&str], &[&str]); 3] = [
+        (&["a", "b"], &["a", "b"]),
+        (&["c", "d"], &["a"]),
+        (&["c", "d"], &["a"]),
+    ];
+    for (updated, replaced) in expected {
+        let res = client
+            .get(&url)
+            .header("x-test", "a")
+            .header("x-test", "b")
+            .send()
+            .await?;
+        if !legacy_headers {
+            assert_eq!(header_values(res.headers(), "x-stored"), ["a", "b"]);
+            assert_eq!(header_values(res.headers(), "x-updated"), updated);
+            assert_eq!(header_values(res.headers(), "x-replaced"), replaced);
+            assert_eq!(
+                header_values(res.headers(), "content-range"),
+                ["bytes 0-3/4", "bytes 0-3/5"]
+            );
+        }
+        assert_eq!(res.bytes().await?, TEST_BODY);
+    }
+
+    let requests = mock_server.received_requests().await.unwrap();
+    for request in &requests[1..] {
+        assert!(request.headers.contains_key("if-none-match"));
+        assert_eq!(header_values(&request.headers, "x-test"), ["a", "b"]);
+    }
+    Ok(())
+}
+
+/// Sends two requests through `cache`. The stored response answers the second
+/// request. Asserts that the response keeps the two values of a header.
+async fn assert_cache_hit_keeps_repeated_headers(
+    cache: impl client_middleware::Middleware,
+) -> Result<()> {
+    let mock_server = MockServer::start().await;
+    Mock::given(method(GET))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("cache-control", CACHEABLE_PUBLIC)
+                .append_header("x-stored", "a")
+                .append_header("x-stored", "b")
+                .set_body_bytes(TEST_BODY),
+        )
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+    let url = format!("{}/", mock_server.uri());
+    let client = ClientBuilder::new(Client::new()).with(cache).build();
+
+    for _ in 0..2 {
+        let res = client.get(&url).send().await?;
+        assert_eq!(header_values(res.headers(), "x-stored"), ["a", "b"]);
+        assert_eq!(res.bytes().await?, TEST_BODY);
+    }
+    Ok(())
+}
+
+// With `http-headers-compat`, the buffered cache keeps its headers in the
+// legacy format, which keeps one value for each header.
+#[cfg(not(feature = "http-headers-compat"))]
+#[tokio::test]
+async fn cache_hit_keeps_repeated_headers() -> Result<()> {
+    assert_cache_hit_keeps_repeated_headers(Cache(HttpCache {
+        mode: CacheMode::Default,
+        manager: create_cache_manager(),
+        options: Default::default(),
+    }))
+    .await
+}
+
+#[cfg(feature = "streaming")]
+#[tokio::test]
+async fn streaming_cache_hit_keeps_repeated_headers() -> Result<()> {
+    use crate::StreamingCache;
+    use http_cache::StreamingManager;
+
+    let manager = StreamingManager::with_temp_dir(100).await?;
+    assert_cache_hit_keeps_repeated_headers(StreamingCache::new(
+        manager,
+        CacheMode::Default,
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn revalidation_keeps_repeated_headers() -> Result<()> {
+    assert_revalidation_keeps_repeated_headers(
+        Cache(HttpCache {
+            mode: CacheMode::Default,
+            manager: create_cache_manager(),
+            options: Default::default(),
+        }),
+        cfg!(feature = "http-headers-compat"),
+    )
+    .await
+}
+
+#[cfg(feature = "streaming")]
+#[tokio::test]
+async fn streaming_revalidation_keeps_repeated_headers() -> Result<()> {
+    use crate::StreamingCache;
+    use http_cache::StreamingManager;
+
+    let manager = StreamingManager::with_temp_dir(100).await?;
+    assert_revalidation_keeps_repeated_headers(
+        StreamingCache::new(manager, CacheMode::Default),
+        false,
+    )
+    .await
+}
+
 /// `(stored cache-control, status served)` when revalidating a stale 200 gets
 /// a 500.
 /// The stored response's `Cache-Control`, whether it varies on a header that
