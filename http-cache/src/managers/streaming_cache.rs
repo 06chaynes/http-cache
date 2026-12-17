@@ -1621,6 +1621,14 @@ mod tests {
         resp.into_body().collect().await.unwrap().to_bytes()
     }
 
+    /// Waits until all spawned tasks are complete, for example a deferred heal.
+    async fn settle() {
+        while tokio::runtime::Handle::current().metrics().num_alive_tasks() > 0
+        {
+            tokio::task::yield_now().await;
+        }
+    }
+
     /// Stores an "old" response under `key`, for a declined put to remove.
     async fn put_old_entry(manager: &StreamingManager, key: &str) {
         let stored = manager
@@ -1880,12 +1888,7 @@ mod tests {
         std::fs::write(&body_path, &contents).unwrap();
         let (resp, _) = manager.get("c").await.unwrap().unwrap();
         assert!(resp.into_body().collect().await.is_err());
-        for _ in 0..1000 {
-            if manager.redb_get("c").await.unwrap().is_none() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        settle().await;
         assert_limited(&manager, &["d"], 100).await;
 
         // A declined store removes the entry it would have replaced.
@@ -2977,16 +2980,11 @@ mod tests {
         let collected = resp.into_body().collect().await;
         assert!(collected.is_err(), "corrupt body must fail the stream");
 
-        // Self-heal runs asynchronously; poll until the entry is gone.
-        // yield_now instead of sleep: tokio's "time" feature is not part of
-        // the streaming feature gate.
-        for _ in 0..1000 {
-            if manager.get("k").await.unwrap().is_none() {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-        panic!("corrupt entry was not self-healed");
+        settle().await;
+        assert!(
+            manager.get("k").await.unwrap().is_none(),
+            "corrupt entry was not self-healed"
+        );
     }
 
     #[tokio::test]
@@ -3027,9 +3025,7 @@ mod tests {
         // The corrupt stream errors, but the heal it fires must not touch
         // the entry written after the corrupt read.
         assert!(resp.into_body().collect().await.is_err());
-        for _ in 0..1000 {
-            tokio::task::yield_now().await;
-        }
+        settle().await;
         let (resp, _) = manager
             .get("k")
             .await
