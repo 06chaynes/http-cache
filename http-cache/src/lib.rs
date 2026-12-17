@@ -40,7 +40,10 @@ use std::{
     time::SystemTime,
 };
 
-use http::{header::CACHE_CONTROL, request, response, StatusCode};
+use http::{
+    header::{CACHE_CONTROL, IF_MODIFIED_SINCE, IF_NONE_MATCH},
+    request, response, StatusCode,
+};
 use http_cache_semantics::{AfterResponse, BeforeRequest, CachePolicy};
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -612,15 +615,7 @@ impl<T: CacheManager> HttpCache<T> {
             None => middleware.policy(&res)?,
         };
         let is_get_head = middleware.is_method_get_head();
-        let mode = self.cache_mode(middleware)?;
-        let mut is_cacheable = is_get_head
-            && mode != CacheMode::NoStore
-            && res.status == 200
-            && policy.is_storable();
-        if mode == CacheMode::IgnoreRules && res.status == 200 {
-            is_cacheable = true;
-        }
-        if is_cacheable {
+        if self.is_cacheable(middleware, &res, &policy)? {
             Ok(self
                 .manager
                 .put(
@@ -644,15 +639,30 @@ impl<T: CacheManager> HttpCache<T> {
         }
     }
 
+    /// Whether `res` may be stored for the request.
+    fn is_cacheable(
+        &self,
+        middleware: &impl Middleware,
+        res: &HttpResponse,
+        policy: &CachePolicy,
+    ) -> Result<bool> {
+        let mode = self.cache_mode(middleware)?;
+        Ok(res.status == 200
+            && (mode == CacheMode::IgnoreRules
+                || (middleware.is_method_get_head()
+                    && mode != CacheMode::NoStore
+                    && policy.is_storable())))
+    }
+
     async fn conditional_fetch(
         &self,
         mut middleware: impl Middleware,
         mut cached_res: HttpResponse,
         mut policy: CachePolicy,
     ) -> Result<HttpResponse> {
-        let before_req =
-            policy.before_request(&middleware.parts()?, SystemTime::now());
-        match before_req {
+        let parts = middleware.parts()?;
+        let before_req = policy.before_request(&parts, SystemTime::now());
+        let (matches, revalidate) = match before_req {
             BeforeRequest::Fresh(parts) => {
                 cached_res.update_headers(&parts)?;
                 if self.options.cache_status_headers {
@@ -661,17 +671,27 @@ impl<T: CacheManager> HttpCache<T> {
                 }
                 return Ok(cached_res);
             }
-            BeforeRequest::Stale { request: parts, matches } => {
-                if matches {
-                    middleware.update_headers(&parts)?;
+            BeforeRequest::Stale { request: stale_parts, matches } => {
+                let revalidate = matches && !has_own_validator(&parts.headers);
+                if revalidate {
+                    middleware.update_headers(&stale_parts)?;
                 }
+                (matches, revalidate)
             }
-        }
+        };
+        let serve_stale = matches
+            && allows_stale_on_error(
+                &cached_res,
+                self.options.cache_options.unwrap_or_default().shared,
+            );
         let req_url = middleware.url()?;
         match middleware.remote_fetch().await {
             Ok(mut cond_res) => {
                 let status = StatusCode::from_u16(cond_res.status)?;
-                if status.is_server_error() && cached_res.must_revalidate() {
+                // On a server error, act as if the server hadn't responded
+                // (RFC 9111 s4.3.3): serve the stale response, if it is the
+                // one for this request and its directives allow that.
+                if status.is_server_error() && serve_stale {
                     //   111 Revalidation failed
                     //   MUST be included if a cache returns a stale response
                     //   because an attempt to revalidate the response failed,
@@ -686,7 +706,7 @@ impl<T: CacheManager> HttpCache<T> {
                         cached_res.cache_status(HitOrMiss::HIT);
                     }
                     Ok(cached_res)
-                } else if cond_res.status == 304 {
+                } else if cond_res.status == 304 && revalidate {
                     let after_res = policy.after_response(
                         &middleware.parts()?,
                         &cond_res.parts()?,
@@ -713,7 +733,10 @@ impl<T: CacheManager> HttpCache<T> {
                         )
                         .await?;
                     Ok(res)
-                } else if cond_res.status == 200 {
+                } else {
+                    // A full response replaces the stored one (RFC 9111
+                    // s4.3.3), whatever its status. A 304 here answers
+                    // validators the cache did not send.
                     let policy = match self.options.cache_options {
                         Some(options) => middleware
                             .policy_with_options(&cond_res, options)?,
@@ -723,25 +746,28 @@ impl<T: CacheManager> HttpCache<T> {
                         cond_res.cache_status(HitOrMiss::MISS);
                         cond_res.cache_lookup_status(HitOrMiss::HIT);
                     }
-                    let res = self
-                        .manager
-                        .put(
-                            self.options
-                                .create_cache_key(&middleware.parts()?, None),
-                            cond_res,
-                            policy,
-                        )
-                        .await?;
-                    Ok(res)
-                } else {
-                    if self.options.cache_status_headers {
-                        cached_res.cache_status(HitOrMiss::HIT);
+                    let cache_key = self.options.create_cache_key(&parts, None);
+                    if self.is_cacheable(&middleware, &cond_res, &policy)? {
+                        Ok(self
+                            .manager
+                            .put(cache_key, cond_res, policy)
+                            .await?)
+                    } else {
+                        // Drop the stored response so it isn't served in
+                        // place of this one. On a server error, keep it as if
+                        // the server hadn't responded (RFC 9111 s4.3.3), and
+                        // on a 304, which says nothing about it.
+                        if !status.is_server_error()
+                            && status != StatusCode::NOT_MODIFIED
+                        {
+                            self.manager.delete(&cache_key).await.ok();
+                        }
+                        Ok(cond_res)
                     }
-                    Ok(cached_res)
                 }
             }
             Err(e) => {
-                if cached_res.must_revalidate() {
+                if !serve_stale {
                     Err(e)
                 } else {
                     //   111 Revalidation failed
@@ -762,6 +788,32 @@ impl<T: CacheManager> HttpCache<T> {
             }
         }
     }
+}
+
+/// Whether the request carries its own `If-None-Match` or `If-Modified-Since`.
+fn has_own_validator(headers: &http::HeaderMap) -> bool {
+    headers.contains_key(IF_NONE_MATCH)
+        || headers.contains_key(IF_MODIFIED_SINCE)
+}
+
+/// RFC 9111 s4.2.4: whether a stored response may be served stale when
+/// revalidating it failed. `no-cache` and `must-revalidate` forbid that, and so
+/// do `proxy-revalidate` and `s-maxage` in a shared cache.
+fn allows_stale_on_error(response: &HttpResponse, shared: bool) -> bool {
+    !response.headers.get(CACHE_CONTROL.as_str()).is_some_and(|value| {
+        value.split(',').any(|directive| {
+            let name = directive
+                .split('=')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            name == "no-cache"
+                || name == "must-revalidate"
+                || (shared
+                    && (name == "proxy-revalidate" || name == "s-maxage"))
+        })
+    })
 }
 
 #[cfg(test)]

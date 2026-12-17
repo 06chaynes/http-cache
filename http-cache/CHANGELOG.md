@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.21.1] - 2026-11-23
+
+### Fixed
+
+- A request with its own `If-None-Match` or `If-Modified-Since` that a fresh stored response does not answer is now sent on without the stored response's validators, and a `304` to it is passed on, leaving the stored response as it was. Previously the stored response was served and stored again under the request, so a response for another `Vary` variant, such as another user's with `Vary: Cookie`, could be served to it and to later requests ([GHSA-786r-q9rp-86jf](https://github.com/06chaynes/http-cache/security/advisories/GHSA-786r-q9rp-86jf))
+- A full response to a revalidation is now passed on, and replaces the stored response or removes it when it cannot be cached. Previously any status other than `200` and `304`, such as a `401`, `403` or `404`, was answered with the stored response, and a `200` with `no-store`, or `private` in a shared cache, was stored and then served to later requests
+- A stored response is now served stale after a failed revalidation only when it matches the request's `Vary` headers and has no `no-cache` or `must-revalidate`, nor `proxy-revalidate` or `s-maxage` in shared caches. Previously it was served on any server error, and on a network error unless it had `must-revalidate`, whatever its `Vary` headers
+
 ## [0.21.0] - 2025-06-25
 
 ### Added
