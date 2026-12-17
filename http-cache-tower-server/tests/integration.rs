@@ -1356,3 +1356,63 @@ async fn test_cache_status_headers_disabled() {
         "Should not have x-cache header when disabled, even on HIT"
     );
 }
+
+/// Stores a response without an explicit lifetime for a request with
+/// `header: a`, then checks that it is served for that request only, not for
+/// one with `header: b`.
+async fn assert_not_shared(
+    header: &'static str,
+    vary: bool,
+    cache_control: Option<&'static str>,
+    options: ServerCacheOptions,
+) {
+    let layer =
+        ServerCacheLayer::new(MemoryCacheManager::new()).with_options(options);
+    let mut service = layer.layer(tower::service_fn(
+        move |req: Request<Full<Bytes>>| async move {
+            let value = req.headers()[header].to_str().unwrap().to_owned();
+            let mut res = Response::builder().status(StatusCode::OK);
+            if vary {
+                res = res.header("vary", header);
+            }
+            if let Some(cache_control) = cache_control {
+                res = res.header("cache-control", cache_control);
+            }
+            Ok::<_, std::io::Error>(
+                res.body(Full::new(Bytes::from(value))).unwrap(),
+            )
+        },
+    ));
+    let request = |value| {
+        Request::get("/variant")
+            .header(header, value)
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    };
+    let case = format!("{header}, vary {vary}, {cache_control:?}");
+
+    service.ready().await.unwrap().call(request("a")).await.unwrap();
+    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    let res = service.ready().await.unwrap().call(request("a")).await.unwrap();
+    assert_eq!(res.headers()["x-cache"], "HIT", "{case}");
+
+    let res = service.ready().await.unwrap().call(request("b")).await.unwrap();
+    assert_eq!(res.headers()["x-cache"], "MISS", "{case}");
+    let body = http_body_util::BodyExt::collect(res.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    assert_eq!(body, "b", "{case}");
+}
+
+#[tokio::test]
+async fn test_response_without_explicit_ttl_is_not_shared() {
+    let cache_by_default =
+        ServerCacheOptions { cache_by_default: true, ..Default::default() };
+
+    // Another variant of a response with `Vary`.
+    assert_not_shared("cookie", true, Some("public"), Default::default()).await;
+    assert_not_shared("accept-language", true, None, cache_by_default).await;
+    // The same path on another host.
+    assert_not_shared("host", false, Some("public"), Default::default()).await;
+}

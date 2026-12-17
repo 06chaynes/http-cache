@@ -193,7 +193,7 @@ let options = ServerCacheOptions {
     // Cache responses without explicit Cache-Control
     cache_by_default: false,
 
-    // Respect Vary header (currently extracted but not enforced)
+    // Respect Vary header
     respect_vary: true,
 };
 
@@ -370,13 +370,6 @@ async fn short_cache_handler() -> impl IntoResponse {
 ```
 
 ## Limitations
-
-### Vary Header
-
-The middleware extracts `Vary` headers but does not currently enforce them during cache lookup. For content negotiation:
-
-- Use a `CustomKeyer` that includes relevant headers in the cache key, OR
-- Set `Cache-Control: private` to prevent caching
 
 ### Authorization Header
 

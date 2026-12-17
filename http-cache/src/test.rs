@@ -1849,7 +1849,7 @@ mod rate_limiting_tests {
     use crate::url_hostname;
     use std::num::NonZero;
     use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     // Mock rate limiter that tracks calls for testing
     #[derive(Debug)]
@@ -1929,45 +1929,27 @@ mod rate_limiting_tests {
 
     #[tokio::test]
     async fn test_rate_limiting_with_actual_governor() {
-        // Test with actual governor rate limiter
-        let quota = Quota::per_second(NonZero::new(2).unwrap()); // 2 requests per second
-        let limiter = DomainRateLimiter::new(quota);
+        // An hourly quota does not fill again during the test.
+        let limiter =
+            DomainRateLimiter::new(Quota::per_hour(NonZero::new(2).unwrap()));
 
-        let start = Instant::now();
-
-        // First request should be immediate
         limiter.until_key_ready("example.com").await;
-        let first_duration = start.elapsed();
-
-        // Second request should also be immediate (within burst)
         limiter.until_key_ready("example.com").await;
-        let second_duration = start.elapsed();
 
-        // Both should be very fast
-        assert!(first_duration < Duration::from_millis(10));
-        assert!(second_duration < Duration::from_millis(10));
-
-        // Test with different domain (should be separate rate limit)
-        limiter.until_key_ready("other.com").await;
-        let third_duration = start.elapsed();
-        assert!(third_duration < Duration::from_millis(10));
+        assert!(!limiter.check_key("example.com"));
+        assert!(limiter.check_key("other.com"));
     }
 
     #[tokio::test]
     async fn test_direct_rate_limiter_behavior() {
-        // Test direct rate limiter that applies globally
-        let quota = Quota::per_second(NonZero::new(10).unwrap()); // Higher quota for testing
-        let limiter = DirectRateLimiter::direct(quota);
+        let limiter = DirectRateLimiter::direct(Quota::per_hour(
+            NonZero::new(2).unwrap(),
+        ));
 
-        let start = Instant::now();
+        limiter.until_key_ready("example.com").await;
 
-        // First request should be immediate
-        limiter.until_key_ready("any_key").await;
-        let first_duration = start.elapsed();
-        assert!(first_duration < Duration::from_millis(100));
-
-        // Test that check_key works (should still have quota)
-        assert!(limiter.check_key("any_key"));
+        assert!(limiter.check_key("other.com"));
+        assert!(!limiter.check_key("example.com"));
     }
 
     #[test]

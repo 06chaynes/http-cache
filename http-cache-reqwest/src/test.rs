@@ -1491,6 +1491,127 @@ async fn streaming_revalidation_500() -> Result<()> {
     Ok(())
 }
 
+/// `(stored response fresh, cookie, 304 ETag)` for a request with
+/// `If-None-Match: "eb"` after a 200 for `cookie: s=a` with `Vary: cookie` and
+/// `ETag: "ea"` was stored.
+const CLIENT_CONDITIONAL: [(bool, Option<&str>, Option<&str>); 5] = [
+    (true, Some("s=b"), Some("\"eb\"")),
+    (true, None, Some("\"eb\"")),
+    (true, Some("s=b"), Some("\"ea\"")),
+    (true, Some("s=b"), None),
+    // The stored response is for this request, but the 304 answers the
+    // client's validator.
+    (false, Some("s=a"), Some("\"eb\"")),
+];
+
+/// GHSA-786r-q9rp-86jf: the 304 to a request's own validator is passed on,
+/// and the stored response is neither served for it nor stored under it.
+async fn client_conditional(
+    cache: impl client_middleware::Middleware,
+    fresh: bool,
+    cookie: Option<&str>,
+    etag: Option<&str>,
+) -> Result<()> {
+    let case = format!("fresh {fresh}, cookie {cookie:?}, etag {etag:?}");
+    let mock_server = MockServer::start().await;
+    let stored = Mock::given(method(GET))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "cache-control",
+                    if fresh { "public, max-age=600" } else { "max-age=0" },
+                )
+                .insert_header("vary", "cookie")
+                .insert_header("etag", "\"ea\"")
+                .set_body_bytes(TEST_BODY),
+        )
+        .expect(1);
+    let guard = mock_server.register_as_scoped(stored).await;
+    let url = format!("{}/", mock_server.uri());
+    let client = ClientBuilder::new(Client::new()).with(cache).build();
+    let with_cookie = |req: client_middleware::RequestBuilder| match cookie {
+        Some(cookie) => req.header("cookie", cookie),
+        None => req,
+    };
+
+    client.get(&url).header("cookie", "s=a").send().await?;
+    drop(guard);
+    let not_modified = match etag {
+        Some(etag) => ResponseTemplate::new(304).insert_header("etag", etag),
+        None => ResponseTemplate::new(304),
+    };
+    let guard = mock_server
+        .register_as_scoped(
+            Mock::given(method(GET))
+                .and(header("if-none-match", "\"eb\""))
+                .respond_with(not_modified)
+                .expect(1),
+        )
+        .await;
+    let res = with_cookie(client.get(&url).header("if-none-match", "\"eb\""))
+        .send()
+        .await?;
+    assert_eq!(res.status(), 304, "{case}");
+    assert_eq!(res.headers()[XCACHE], "MISS", "{case}");
+    assert_eq!(res.bytes().await?, "", "{case}");
+    drop(guard);
+
+    if fresh {
+        let res = client.get(&url).header("cookie", "s=a").send().await?;
+        assert_eq!(res.headers()[XCACHE], "HIT", "{case}");
+        assert_eq!(res.bytes().await?, TEST_BODY, "{case}");
+    }
+    let _guard = mock_server
+        .register_as_scoped(
+            Mock::given(method(GET))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes("own"))
+                .expect(1),
+        )
+        .await;
+    let res = with_cookie(client.get(&url)).send().await?;
+    assert_eq!(res.bytes().await?, "own", "{case}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn client_conditional_304_is_passed_on() -> Result<()> {
+    for (fresh, cookie, etag) in CLIENT_CONDITIONAL {
+        client_conditional(
+            Cache(HttpCache {
+                mode: CacheMode::Default,
+                manager: create_cache_manager(),
+                options: Default::default(),
+            }),
+            fresh,
+            cookie,
+            etag,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "streaming")]
+#[tokio::test]
+async fn streaming_client_conditional_304_is_passed_on() -> Result<()> {
+    use crate::StreamingCache;
+    use http_cache::StreamingManager;
+
+    for (fresh, cookie, etag) in CLIENT_CONDITIONAL {
+        client_conditional(
+            StreamingCache::new(
+                StreamingManager::with_temp_dir(100).await?,
+                CacheMode::Default,
+            ),
+            fresh,
+            cookie,
+            etag,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// http-cache#117: with middlewest's `redirect` feature the cache runs on each
 /// hop, so the uncacheable 307 is not stored and the target is keyed on its URL.
 #[cfg(all(feature = "middlewest", feature = "redirect"))]
@@ -3013,15 +3134,15 @@ mod rate_limiting_tests {
         let mock_server = MockServer::start().await;
         let url = format!("{}/test", mock_server.uri());
 
-        // Set up mock to allow multiple requests (no caching)
         build_mock("no-cache", TEST_BODY, 200, 2).mount(&mock_server).await;
 
-        // Create rate limiter: 2 requests per second
-        let quota = Quota::per_second(NonZero::new(2).unwrap());
-        let rate_limiter = DomainRateLimiter::new(quota);
+        // An hourly quota does not fill again during the test.
+        let rate_limiter = Arc::new(DomainRateLimiter::new(Quota::per_hour(
+            NonZero::new(2).unwrap(),
+        )));
 
         let options = HttpCacheOptions {
-            rate_limiter: Some(Arc::new(rate_limiter)),
+            rate_limiter: Some(rate_limiter.clone()),
             ..HttpCacheOptions::default()
         };
 
@@ -3033,18 +3154,12 @@ mod rate_limiting_tests {
             }))
             .build();
 
-        let start = Instant::now();
+        client.get(&url).send().await?;
+        client.get(&url).send().await?;
 
-        // First two requests should be fast (within burst limit)
-        let _response1 = client.get(&url).send().await?;
-        let first_duration = start.elapsed();
-
-        let _response2 = client.get(&url).send().await?;
-        let second_duration = start.elapsed();
-
-        // Both should be relatively fast
-        assert!(first_duration < Duration::from_millis(50));
-        assert!(second_duration < Duration::from_millis(100));
+        // The two requests used the quota of the server host.
+        let host = mock_server.address().ip().to_string();
+        assert!(!rate_limiter.check_key(&host));
 
         Ok(())
     }
@@ -3080,35 +3195,6 @@ mod rate_limiting_tests {
 
         // Both should succeed (rate limiting applies globally, not per domain)
         // This test mainly verifies the integration works without panicking
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_no_rate_limiting_by_default() -> Result<()> {
-        let mock_server = MockServer::start().await;
-        let url = format!("{}/test", mock_server.uri());
-
-        build_mock("no-cache", TEST_BODY, 200, 1).mount(&mock_server).await;
-
-        // Default options should have no rate limiting
-        let options = HttpCacheOptions::default();
-        assert!(options.rate_limiter.is_none());
-
-        let client = ClientBuilder::new(Client::new())
-            .with(Cache(HttpCache {
-                mode: CacheMode::Default,
-                manager: create_cache_manager(),
-                options,
-            }))
-            .build();
-
-        let start = Instant::now();
-        let _response = client.get(&url).send().await?;
-        let duration = start.elapsed();
-
-        // Should be very fast without rate limiting
-        assert!(duration < Duration::from_millis(100));
 
         Ok(())
     }

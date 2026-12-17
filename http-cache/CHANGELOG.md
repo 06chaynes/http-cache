@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.0.0-alpha.11] - 2026-11-23
+
+### Fixed
+
+- A request with its own `If-None-Match` or `If-Modified-Since` that a fresh stored response does not answer is now sent on without the stored response's validators, and a `304` to it is passed on, leaving the stored response as it was. Previously the stored response was served and stored again under the request, so a response for another `Vary` variant, such as another user's with `Vary: Cookie`, could be served to it and to later requests ([GHSA-786r-q9rp-86jf](https://github.com/06chaynes/http-cache/security/advisories/GHSA-786r-q9rp-86jf))
+
 ## [1.0.0-alpha.10] - 2026-11-11
 
 ### Added
