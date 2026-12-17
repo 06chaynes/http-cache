@@ -1,6 +1,6 @@
 [package]
 name = "http-cache-tower-server"
-version = "0.2.7"
+version = "0.2.8"
 description = "Server-side HTTP response caching middleware for Tower/Axum"
 authors = ["Christian Haynes <06chaynes@gmail.com>", "Kat Marchán <kzm@zkat.tech>"]
 repository = "https://github.com/06chaynes/http-cache"

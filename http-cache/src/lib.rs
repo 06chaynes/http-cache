@@ -341,7 +341,9 @@ use std::{
 
 use http::{
     HeaderValue, Response, StatusCode,
-    header::{CACHE_CONTROL, EXPIRES, PRAGMA},
+    header::{
+        CACHE_CONTROL, EXPIRES, IF_MODIFIED_SINCE, IF_NONE_MATCH, PRAGMA,
+    },
     request, response,
 };
 use http_cache_semantics::{AfterResponse, BeforeRequest, CachePolicy};
@@ -2049,6 +2051,12 @@ fn response_remove_warning<B>(response: &mut Response<B>) {
     response.headers_mut().remove(WARNING);
 }
 
+/// Whether the request carries its own `If-None-Match` or `If-Modified-Since`.
+fn has_own_validator(headers: &http::HeaderMap) -> bool {
+    headers.contains_key(IF_NONE_MATCH)
+        || headers.contains_key(IF_MODIFIED_SINCE)
+}
+
 /// RFC 9111 s4.2.4: whether a stored response may be served stale when
 /// revalidating it failed. `no-cache` and `must-revalidate` forbid that, and so
 /// do `proxy-revalidate` and `s-maxage` in a shared cache.
@@ -2558,9 +2566,8 @@ where
                 // Apply rate limiting before revalidation request
                 self.apply_rate_limiting(&req_url).await;
 
-                // Only send conditional headers when matches is true
-                // (matching reference behavior at HttpCache::conditional_fetch)
-                let fetch_result = if matches {
+                let revalidate = matches && !has_own_validator(&parts.headers);
+                let fetch_result = if revalidate {
                     fetch(FetchRequest::Conditional(Box::new(stale_parts)))
                         .await
                 } else if analysis.cache_mode == CacheMode::NoCache {
@@ -2597,7 +2604,9 @@ where
                                 );
                             }
                             Ok(cached_res)
-                        } else if status == StatusCode::NOT_MODIFIED {
+                        } else if status == StatusCode::NOT_MODIFIED
+                            && revalidate
+                        {
                             // 304 Not Modified — update cached response
                             // headers using policy.after_response
                             let (cond_parts, _cond_body) =
@@ -2689,7 +2698,8 @@ where
                             Ok(cached_res)
                         } else {
                             // A full response replaces the stored one
-                            // (RFC 9111 s4.3.3), whatever its status.
+                            // (RFC 9111 s4.3.3), whatever its status. A 304
+                            // here answers validators the cache did not send.
                             let (cond_parts, cond_body) = cond_res.into_parts();
                             let new_policy = self
                                 .options
@@ -2772,8 +2782,10 @@ where
                                 // Drop the stored response so it isn't
                                 // served in place of this one. On a server
                                 // error, keep it as if the server hadn't
-                                // responded (RFC 9111 s4.3.3).
+                                // responded (RFC 9111 s4.3.3), and on a 304,
+                                // which says nothing about it.
                                 if !status.is_server_error()
+                                    && status != StatusCode::NOT_MODIFIED
                                     && let Err(e) =
                                         self.manager.delete(&cache_key).await
                                 {
@@ -3086,7 +3098,7 @@ impl<T: CacheManager> HttpCache<T> {
     ) -> Result<HttpResponse> {
         let parts = middleware.parts()?;
         let before_req = policy.before_request(&parts, SystemTime::now());
-        let matches = match before_req {
+        let (matches, revalidate) = match before_req {
             BeforeRequest::Fresh(mut parts) => {
                 drop_policy_cache_control(&mut parts.headers, None);
                 cached_res.update_headers(&parts)?;
@@ -3096,11 +3108,12 @@ impl<T: CacheManager> HttpCache<T> {
                 }
                 return Ok(cached_res);
             }
-            BeforeRequest::Stale { request: parts, matches } => {
-                if matches {
-                    middleware.update_headers(&parts)?;
+            BeforeRequest::Stale { request: stale_parts, matches } => {
+                let revalidate = matches && !has_own_validator(&parts.headers);
+                if revalidate {
+                    middleware.update_headers(&stale_parts)?;
                 }
-                matches
+                (matches, revalidate)
             }
         };
         let serve_stale = matches
@@ -3132,7 +3145,7 @@ impl<T: CacheManager> HttpCache<T> {
                         cached_res.cache_status(HitOrMiss::HIT);
                     }
                     Ok(cached_res)
-                } else if cond_res.status == 304 {
+                } else if cond_res.status == 304 && revalidate {
                     let cond_parts = cond_res.parts()?;
                     let after_res = policy.after_response(
                         &parts,
@@ -3169,7 +3182,8 @@ impl<T: CacheManager> HttpCache<T> {
                     Ok(res)
                 } else {
                     // A full response replaces the stored one (RFC 9111
-                    // s4.3.3), whatever its status.
+                    // s4.3.3), whatever its status. A 304 here answers
+                    // validators the cache did not send.
                     let response_parts = cond_res.parts()?;
                     let policy = self
                         .options
@@ -3207,8 +3221,10 @@ impl<T: CacheManager> HttpCache<T> {
                     } else {
                         // Drop the stored response so it isn't served in
                         // place of this one. On a server error, keep it as if
-                        // the server hadn't responded (RFC 9111 s4.3.3).
+                        // the server hadn't responded (RFC 9111 s4.3.3), and
+                        // on a 304, which says nothing about it.
                         if !status.is_server_error()
+                            && status != StatusCode::NOT_MODIFIED
                             && let Err(e) =
                                 self.manager.delete(&cache_key).await
                         {
