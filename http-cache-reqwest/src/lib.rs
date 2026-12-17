@@ -349,7 +349,7 @@ use http::{
 };
 use http_cache::{
     BoxError, HitOrMiss, Middleware, Result, Url, XCACHE, XCACHELOOKUP,
-    url_parse,
+    merge_headers, url_parse,
 };
 use reqwest::{Request, Response, ResponseBuilderExt};
 #[cfg(all(feature = "reqwest-middleware", feature = "middlewest"))]
@@ -366,17 +366,6 @@ use client_middleware::{Error, Next};
 pub(crate) use middlewest as client_middleware;
 #[cfg(not(feature = "middlewest"))]
 pub(crate) use reqwest_middleware as client_middleware;
-
-/// Replaces `dst` entries for every header name present in `src`, keeping
-/// every value of a repeated header (clear-then-append).
-fn merge_headers(dst: &mut http::HeaderMap, src: &http::HeaderMap) {
-    for name in src.keys() {
-        dst.remove(name);
-    }
-    for (name, value) in src.iter() {
-        dst.append(name.clone(), value.clone());
-    }
-}
 
 /// Helper function to convert our error types to reqwest middleware errors
 fn to_middleware_error<E: std::error::Error + Send + Sync + 'static>(

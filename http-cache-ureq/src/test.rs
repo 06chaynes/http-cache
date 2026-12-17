@@ -600,7 +600,7 @@ async fn revalidation_keeps_repeated_request_headers() {
         assert_eq!(res.as_bytes(), TEST_BODY);
     }
 
-    // The second request was the revalidation, and kept both values.
+    // The second request is the revalidation. It kept the two values.
     let requests = mock_server.received_requests().await.unwrap();
     let revalidation = requests.last().unwrap();
     assert!(revalidation.headers.contains_key("if-none-match"));

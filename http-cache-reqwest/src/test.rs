@@ -1253,12 +1253,15 @@ fn header_values<'a>(headers: &'a http::HeaderMap, name: &str) -> Vec<&'a str> {
     headers.get_all(name).iter().map(|v| v.to_str().unwrap()).collect()
 }
 
-/// Sends three requests with two `x-test` values through `cache`. The first
-/// is answered by a stale 200 that repeats `x-stored` and `x-updated`, the
-/// others are revalidations, answered by a 304 that repeats `x-updated`. Asserts
-/// that every value of a repeated header is kept: in the revalidation request,
-/// in the response to it, and in the stored response. `legacy_headers` skips
-/// the response checks, for a cache that stores one value per header.
+/// Sends three requests through `cache`, each with two `x-test` values. A stale
+/// 200 answers the first request. It has two values of `x-stored`, `x-updated`,
+/// `x-replaced` and `content-range`. A 304 answers the two revalidations. It
+/// has two values of `x-updated`, and one value of `x-replaced` and
+/// `content-range`. Asserts that the revalidation request, the response to it
+/// and the stored response keep all values of a header. Also asserts that the
+/// 304 replaces all stored values of `x-replaced`, but not of the body field
+/// `content-range`. `legacy_headers` skips the response checks, for a cache
+/// that keeps one value for each header.
 async fn assert_revalidation_keeps_repeated_headers(
     cache: impl client_middleware::Middleware,
     legacy_headers: bool,
@@ -1271,7 +1274,9 @@ async fn assert_revalidation_keeps_repeated_headers(
             ResponseTemplate::new(304)
                 .insert_header("etag", ETAG)
                 .append_header("x-updated", "c")
-                .append_header("x-updated", "d"),
+                .append_header("x-updated", "d")
+                .insert_header("x-replaced", "a")
+                .insert_header("content-range", "bytes 0-3/8"),
         )
         .expect(2)
         .mount(&mock_server)
@@ -1285,6 +1290,10 @@ async fn assert_revalidation_keeps_repeated_headers(
                 .append_header("x-stored", "b")
                 .append_header("x-updated", "a")
                 .append_header("x-updated", "b")
+                .append_header("x-replaced", "a")
+                .append_header("x-replaced", "b")
+                .append_header("content-range", "bytes 0-3/4")
+                .append_header("content-range", "bytes 0-3/5")
                 .set_body_bytes(TEST_BODY),
         )
         .expect(1)
@@ -1293,7 +1302,12 @@ async fn assert_revalidation_keeps_repeated_headers(
     let url = format!("{}/", mock_server.uri());
     let client = ClientBuilder::new(Client::new()).with(cache).build();
 
-    for updated in [["a", "b"], ["c", "d"], ["c", "d"]] {
+    let expected: [(&[&str], &[&str]); 3] = [
+        (&["a", "b"], &["a", "b"]),
+        (&["c", "d"], &["a"]),
+        (&["c", "d"], &["a"]),
+    ];
+    for (updated, replaced) in expected {
         let res = client
             .get(&url)
             .header("x-test", "a")
@@ -1303,6 +1317,11 @@ async fn assert_revalidation_keeps_repeated_headers(
         if !legacy_headers {
             assert_eq!(header_values(res.headers(), "x-stored"), ["a", "b"]);
             assert_eq!(header_values(res.headers(), "x-updated"), updated);
+            assert_eq!(header_values(res.headers(), "x-replaced"), replaced);
+            assert_eq!(
+                header_values(res.headers(), "content-range"),
+                ["bytes 0-3/4", "bytes 0-3/5"]
+            );
         }
         assert_eq!(res.bytes().await?, TEST_BODY);
     }
@@ -1315,8 +1334,8 @@ async fn assert_revalidation_keeps_repeated_headers(
     Ok(())
 }
 
-/// Sends two requests through `cache`, the second answered from the stored
-/// response, and asserts that it kept both values of a repeated header.
+/// Sends two requests through `cache`. The stored response answers the second
+/// request. Asserts that the response keeps the two values of a header.
 async fn assert_cache_hit_keeps_repeated_headers(
     cache: impl client_middleware::Middleware,
 ) -> Result<()> {
@@ -1343,8 +1362,8 @@ async fn assert_cache_hit_keeps_repeated_headers(
     Ok(())
 }
 
-// `http-headers-compat` stores the buffered cache's headers in the legacy
-// format, which has one value per header.
+// With `http-headers-compat`, the buffered cache keeps its headers in the
+// legacy format, which keeps one value for each header.
 #[cfg(not(feature = "http-headers-compat"))]
 #[tokio::test]
 async fn cache_hit_keeps_repeated_headers() -> Result<()> {

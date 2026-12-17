@@ -342,8 +342,9 @@ use std::{
 use http::{
     HeaderValue, Response, StatusCode,
     header::{
-        AGE, CACHE_CONTROL, DATE, EXPIRES, IF_MODIFIED_SINCE, IF_NONE_MATCH,
-        PRAGMA,
+        AGE, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
+        DATE, EXPIRES, IF_MODIFIED_SINCE, IF_NONE_MATCH, PRAGMA,
+        TRANSFER_ENCODING,
     },
     request, response,
 };
@@ -2133,10 +2134,11 @@ fn apply_modify_response_shim<B>(
     }
 }
 
-/// Replaces `dst` entries for every header name present in `src`, preserving
-/// multi-valued headers (clear-then-append; naive `insert`/`extend` drops or
-/// doubles values like `Set-Cookie`).
-fn merge_headers(dst: &mut http::HeaderMap, src: &http::HeaderMap) {
+/// Replaces the values in `dst` of each header name in `src` with all the
+/// values of that name in `src`. Use it as an alternative to `insert` or
+/// `extend`. These drop or duplicate the values of a header with more than one
+/// value, for example `Set-Cookie`.
+pub fn merge_headers(dst: &mut http::HeaderMap, src: &http::HeaderMap) {
     for name in src.keys() {
         dst.remove(name);
     }
@@ -2145,11 +2147,11 @@ fn merge_headers(dst: &mut http::HeaderMap, src: &http::HeaderMap) {
     }
 }
 
-/// `http-cache-semantics` copies headers with `HeaderMap::insert`, so a header
-/// that `src` repeats comes back in `copy` with only one of its values
-/// (kornelski/rusty-http-cache-semantics#33). Puts back all the values from
-/// `src` for such a header. `Age`, `Date` and `Warning` are left alone, since
-/// the policy sets those itself.
+/// Puts back all the values from `src` of a header that has only one of them in
+/// `copy`. `http-cache-semantics` copies headers with `HeaderMap::insert`, which
+/// keeps one value of each header (kornelski/rusty-http-cache-semantics#33).
+/// The function does not change `Age`, `Date` and `Warning`, because the policy
+/// sets them.
 fn restore_repeated_headers(copy: &mut http::HeaderMap, src: &http::HeaderMap) {
     for name in src.keys() {
         let values = src.get_all(name);
@@ -2172,6 +2174,27 @@ fn restore_repeated_headers(copy: &mut http::HeaderMap, src: &http::HeaderMap) {
             }
         }
     }
+}
+
+/// The fields of the stored body, which a 304 does not update (RFC 9111 3.2).
+const BODY_FIELDS: [http::HeaderName; 4] =
+    [CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, TRANSFER_ENCODING];
+
+/// Puts back the values that the policy removed from a response that a 304
+/// updated. The fields of the 304 replace the `stored` fields with the same
+/// name, but not the body fields (RFC 9111 3.2).
+fn restore_revalidated_headers(
+    copy: &mut http::HeaderMap,
+    stored: &http::HeaderMap,
+    not_modified: &http::HeaderMap,
+) {
+    let mut replacements = not_modified.clone();
+    for name in &BODY_FIELDS {
+        replacements.remove(name);
+    }
+    let mut updated = stored.clone();
+    merge_headers(&mut updated, &replacements);
+    restore_repeated_headers(copy, &updated);
 }
 
 /// The directives of every `Cache-Control` header, trimmed.
@@ -2591,10 +2614,6 @@ where
                 Ok(cached_res)
             }
             BeforeRequest::Stale { request: mut stale_parts, matches } => {
-                restore_repeated_headers(
-                    &mut stale_parts.headers,
-                    &parts.headers,
-                );
                 let serve_stale = matches
                     && allows_stale_on_error(
                         cached_res.headers(),
@@ -2606,6 +2625,10 @@ where
 
                 let revalidate = matches && !has_own_validator(&parts.headers);
                 let fetch_result = if revalidate {
+                    restore_repeated_headers(
+                        &mut stale_parts.headers,
+                        &parts.headers,
+                    );
                     fetch(FetchRequest::Conditional(Box::new(stale_parts)))
                         .await
                 } else if analysis.cache_mode == CacheMode::NoCache {
@@ -2664,13 +2687,10 @@ where
                                         &mut new_parts.headers,
                                         Some(&cond_parts.headers),
                                     );
-                                    restore_repeated_headers(
-                                        &mut new_parts.headers,
-                                        &cond_parts.headers,
-                                    );
-                                    restore_repeated_headers(
+                                    restore_revalidated_headers(
                                         &mut new_parts.headers,
                                         cached_res.headers(),
+                                        &cond_parts.headers,
                                     );
                                     merge_headers(
                                         cached_res.headers_mut(),
@@ -3213,13 +3233,10 @@ impl<T: CacheManager> HttpCache<T> {
                                 &mut parts.headers,
                                 Some(&cond_parts.headers),
                             );
-                            restore_repeated_headers(
-                                &mut parts.headers,
-                                &cond_parts.headers,
-                            );
-                            restore_repeated_headers(
+                            restore_revalidated_headers(
                                 &mut parts.headers,
                                 &cached_res.parts()?.headers,
+                                &cond_parts.headers,
                             );
                             cached_res.update_headers(&parts)?;
                         }

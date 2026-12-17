@@ -249,13 +249,7 @@ where
         &mut self,
         parts: &request::Parts,
     ) -> http_cache::Result<()> {
-        // Clear-then-append, so that every value of a repeated header is kept.
-        for name in parts.headers.keys() {
-            self.parts.headers.remove(name);
-        }
-        for (name, value) in parts.headers.iter() {
-            self.parts.headers.append(name.clone(), value.clone());
-        }
+        http_cache::merge_headers(&mut self.parts.headers, &parts.headers);
         Ok(())
     }
 

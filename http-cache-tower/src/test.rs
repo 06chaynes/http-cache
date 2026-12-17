@@ -815,7 +815,7 @@ mod tests {
             CACacheManager::new(cache_dir.path().to_path_buf(), false);
         let cache_layer = HttpCacheLayer::new(cache_manager);
 
-        // The `x-test` values of every request the origin gets.
+        // The `x-test` values of all requests that the origin gets.
         let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let service = tower::service_fn({
             let received = received.clone();
@@ -854,7 +854,7 @@ mod tests {
             assert_eq!(response.status(), StatusCode::OK);
         }
 
-        // The second request was the revalidation, and kept both values.
+        // The second request is the revalidation. It kept the two values.
         assert_eq!(*received.lock().unwrap(), [["a", "b"], ["a", "b"]]);
         Ok(())
     }

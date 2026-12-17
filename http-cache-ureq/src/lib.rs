@@ -820,7 +820,8 @@ impl Middleware for UreqMiddleware<'_> {
             })?;
             headers.push((name.as_str().to_string(), value_str.to_string()));
         }
-        // Clear-then-append, so that every value of a repeated header is kept.
+        // Replaces all values of each header name in `parts`. Uppercase and
+        // lowercase letters in a name are the same.
         self.headers.retain(|(n, _)| {
             !parts
                 .headers
